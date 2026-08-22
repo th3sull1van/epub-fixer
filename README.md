@@ -3,9 +3,6 @@
 Standalone Rust tool that repairs EPUB files rejected by Google Play Books
 with a "processing error". Compiles to a single dependency-free binary.
 
-(A legacy PowerShell implementation lives in the sibling `epub-fixer/`
-repository; this is the primary, maintained version.)
-
 ## Build
 
 ```bash
