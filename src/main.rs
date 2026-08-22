@@ -439,3 +439,173 @@ fn main() {
     println!();
     println!("Done. Upload the '-fixed.epub' file(s) to Google Play Books.");
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fix(entry: &str, text: &str, lang: Option<&str>) -> String {
+        let mut log = Vec::new();
+        match repair_text(entry, text, lang, &mut log) {
+            RepairOutcome::Changed(t) => t,
+            RepairOutcome::Unchanged => text.to_string(),
+        }
+    }
+
+    fn changed(entry: &str, text: &str) -> bool {
+        let mut log = Vec::new();
+        matches!(
+            repair_text(entry, text, None, &mut log),
+            RepairOutcome::Changed(_)
+        )
+    }
+
+    // --- Repair 1: Adept DRM watermark removal -------------------------------
+    #[test]
+    fn adept_meta_is_removed() {
+        let src = "<head><meta name=\"Adept.resource\" value=\"urn:uuid:1\"/></head>";
+        let out = fix("page.xhtml", src, None);
+        assert!(!out.contains("Adept"));
+        assert!(out.contains("<head>"));
+    }
+
+    #[test]
+    fn adept_only_touches_html_entries() {
+        let src = "<opf><meta name=\"Adept.resource\"/></opf>";
+        assert!(!changed("content.opf", src));
+    }
+
+    // --- Repair 2: empty TOC anchors ------------------------------------------
+    #[test]
+    fn empty_anchor_gets_stem_text() {
+        let src = r#"<nav><li><a href="Text/part0003.html"></a></li></nav>"#;
+        let out = fix("nav.xhtml", src, None);
+        assert!(out.contains(r##"<a href="Text/part0003.html">part0003</a>"##));
+    }
+
+    #[test]
+    fn anchors_with_text_are_untouched() {
+        let src = r#"<nav><li><a href="intro.xhtml">Intro</a></li></nav>"#;
+        assert!(!changed("nav.xhtml", src));
+    }
+
+
+    // --- Repair 3: empty nested <ol> -------------------------------------------
+    #[test]
+    fn empty_nested_ol_removed() {
+        let src = "<nav><li><a href=\"a.xhtml\">A</a>\n  <ol>\n  </ol>\n</li></nav>";
+        let out = fix("toc.xhtml", src, None);
+        assert!(!out.contains("<ol>"));
+        assert!(out.contains("A</a>")); // parent content preserved
+    }
+
+    // --- Repair 4: role="presentation" -----------------------------------------
+    #[test]
+    fn presentation_role_stripped_from_anchor() {
+        let src = r##"<p><a id="x" href="#x" role="presentation"></a>text</p>"##;
+        let out = fix("ch.xhtml", src, None);
+        assert!(!out.contains("role="));
+        assert!(out.contains("href=\"#x\"")); // other attrs survive
+    }
+
+    // --- Repair 5: insecure remote url() in SVG ---------------------------------
+    #[test]
+    fn svg_remote_font_url_removed() {
+        let src = "src: local('PT Mono'), url(http://themes.googleusercontent.com/f.woff) format('woff');";
+        let out = fix("img/diagram.svg", src, None);
+        assert!(!out.contains("http://"));
+        assert!(out.contains("local('PT Mono')"));
+    }
+
+    #[test]
+    fn https_urls_in_svg_are_kept() {
+        let src = "src: url(https://example.com/f.woff) format('woff');";
+        assert!(!changed("img/d.svg", src));
+    }
+
+    // --- Repair 6: UUID identifier ------------------------------------------------
+    #[test]
+    fn non_uuid_identifier_regenerated() {
+        let src = "<package unique-identifier=\"pub-id\"><dc:identifier id=\"pub-id\">net.eloquentjavascript</dc:identifier></package>";
+        let out = fix("content.opf", src, None);
+        assert!(out.contains("urn:uuid:"));
+        assert!(!out.contains("net.eloquentjavascript"));
+    }
+
+    #[test]
+    fn valid_uuid_identifier_untouched() {
+        let src = "<package unique-identifier=\"pub-id\"><dc:identifier id=\"pub-id\">urn:uuid:c9418062-20ac-47d4-b8a1-e21f1f1dffab</dc:identifier></package>";
+        assert!(!changed("content.opf", src));
+    }
+
+    #[test]
+    fn bare_uuid_without_prefix_is_normalized() {
+        // a valid hex uuid without urn:uuid: prefix is already fine
+        let src = "<package unique-identifier=\"pub-id\"><dc:identifier id=\"pub-id\">c9418062-20ac-47d4-b8a1-e21f1f1dffab</dc:identifier></package>";
+        assert!(!changed("content.opf", src));
+    }
+
+    #[test]
+    fn only_the_unique_identifier_is_replaced() {
+        let src = "<package unique-identifier=\"uid\"><dc:identifier id=\"other\">ISBN:x</dc:identifier><dc:identifier id=\"uid\">garbage</dc:identifier></package>";
+        let out = fix("content.opf", src, None);
+        assert!(out.contains("ISBN:x")); // untouched sibling survives
+        assert!(out.contains("id=\"uid\">urn:uuid:"));
+    }
+
+    // --- Repair 7: remote-resources property ---------------------------------------
+    #[test]
+    fn svg_item_gains_remote_resources_property() {
+        let src = r#"<item id="d" href="img/d.svg" media-type="image/svg+xml"/>"#;
+        let out = fix("content.opf", src, None);
+        assert!(out.contains("properties=\"remote-resources\""));
+    }
+
+    #[test]
+    fn item_with_existing_property_not_duplicated() {
+        let src = r#"<item id="d" href="img/d.svg" properties="svg"/>"#;
+        let out = fix("content.opf", src, None);
+        assert_eq!(out.matches("remote-resources").count(), 1);
+    }
+
+    // --- Repair 8: language -----------------------------------------------------------
+    #[test]
+    fn language_rewritten_when_requested() {
+        let src = "<metadata><dc:language>en</dc:language></metadata>";
+        let out = fix("content.opf", src, Some("pt"));
+        assert!(out.contains("<dc:language>pt</dc:language>"));
+    }
+
+    #[test]
+    fn language_untouched_when_option_absent() {
+        let src = "<metadata><dc:language>en</dc:language></metadata>";
+        assert!(!changed("content.opf", src));
+    }
+
+    // --- helpers -------------------------------------------------------------------------
+    #[test]
+    fn crc32_known_vector() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn crc32_empty() {
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn sha256_known_vector() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn healthy_book_reports_nothing_to_do() {
+        let clean_page = "<html><body><p>hi</p></body></html>";
+        assert!(!changed("page.xhtml", clean_page));
+        let clean_opf = "<package unique-identifier=\"uid\"><dc:identifier id=\"uid\">urn:uuid:c9418062-20ac-47d4-b8a1-e21f1f1dffab</dc:identifier></package>";
+        assert!(!changed("content.opf", clean_opf));
+    }
+}
