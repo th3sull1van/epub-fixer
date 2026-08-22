@@ -1,0 +1,16 @@
+[package]
+name = "epub-fixer"
+version = "1.0.0"
+edition = "2021"
+description = "Repairs EPUB files rejected by Google Play Books"
+license = "MIT"
+
+[dependencies]
+zip = "2"
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+anyhow = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
