@@ -206,7 +206,10 @@ fn repair_text(entry_name: &str, text: &str, lang: Option<&str>, log: &mut Vec<S
     }
 }
 
-/// CRC-32 (IEEE 802.3), table-free bitwise implementation.
+// CRC-32 (IEEE 802.3), table-free bitwise implementation.
+// The `zip` crate computes checksums itself; this is used by the unit tests
+// to pin the algorithm's correctness, so it only compiles under `cargo test`.
+#[cfg(test)]
 fn crc32(data: &[u8]) -> u32 {
     let mut table = [0u32; 256];
     for (n, slot) in table.iter_mut().enumerate() {
@@ -335,7 +338,6 @@ fn repair_one(src: &Path, out_dir: Option<&Path>, language: Option<&str>) -> any
 
     // Read all non-directory entries into memory, applying repairs.
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut changed_count = 0usize;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let name = entry.name().to_string();
@@ -353,7 +355,6 @@ fn repair_one(src: &Path, out_dir: Option<&Path>, language: Option<&str>) -> any
             match std::str::from_utf8(&bytes) {
                 Ok(text) => match repair_text(&name, text, language, &mut log) {
                     RepairOutcome::Changed(new_text) => {
-                        changed_count += 1;
                         bytes = new_text.into_bytes();
                     }
                     RepairOutcome::Unchanged => {}
