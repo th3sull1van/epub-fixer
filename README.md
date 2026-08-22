@@ -96,7 +96,7 @@ Every run prints a per-book action log plus the SHA-256 of input and output.
 
 All repairs were derived from forensic analysis of two books Google kept rejecting, with delta-testing to prove causality:
 
-| Book | Before | After |
+| Case | Before | After |
 | :--- | :--- | :--- |
 | Case A — DRM-stripped anthology | 79 EPUBCheck errors → rejected | **0 / 0 — accepted by Google** |
 | Case B — technical book with SVG diagrams | 3,471 errors + 10 warnings | **0 errors** / 21 informational warnings |
