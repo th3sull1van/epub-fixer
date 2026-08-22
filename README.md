@@ -12,7 +12,7 @@
   <img src="https://img.shields.io/badge/License-MIT-3b82f6?style=for-the-badge" alt="License MIT">
 </p>
 
-<br>
+</div>
 
 ---
 
