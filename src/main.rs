@@ -10,6 +10,11 @@
 //! 6. Strips insecure `url(http://...)` font refs inside SVGs
 //! 7. Replaces a non-UUID unique-identifier with a fresh UUID v4
 //! 8. Optionally fixes the declared language (`--language pt`)
+//! 9. Deduplicates duplicate `id` attributes in HTML/XHTML (XML ID uniqueness)
+//! 10. Wraps direct inline content in `<blockquote>` with `<div>` (XHTML 1.1 compliance) and removes empty blockquotes
+//! 11. Sanitizes proprietary Kindle URIs (`kindle:embed:...`, `kindle:...`)
+//! 12. Promotes chapter title paragraphs to semantic `<h2>` headings (protects initial letters)
+//! 13. Normalizes distorted excessive CSS margins and adds drop-cap / first-letter clipping protections
 
 use std::env;
 use std::fs;
@@ -66,15 +71,43 @@ fn parse_args() -> Args {
     }
 }
 
-/// Result of repairing one entry's text content.
-enum RepairOutcome {
-    Unchanged,
-    Changed(String),
+/// Normalizes bloated, distorted CSS margins (e.g. 68em, 227em caused by bad MOBI/Kindle conversions).
+/// Any integer/float margin >= 5.0em is scaled down by 10x and clamped between 0.5em and 3.0em.
+fn normalize_css_margins(css: &str) -> (String, usize) {
+    let decl_re = Regex::new(r#"(?i)\b(margin(?:-(?:top|bottom|left|right))?)\s*:\s*([^;]+);"#).unwrap();
+    let em_re = Regex::new(r#"\b(\d+(?:\.\d+)?)em\b"#).unwrap();
+    let mut normalized_count = 0usize;
+
+    let new_css = decl_re.replace_all(css, |caps: &regex::Captures| {
+        let prop = &caps[1];
+        let val = &caps[2];
+        let mut count_in_decl = 0usize;
+        let new_val = em_re.replace_all(val, |em_caps: &regex::Captures| {
+            if let Ok(num) = em_caps[1].parse::<f64>() {
+                if num >= 5.0 {
+                    count_in_decl += 1;
+                    let scaled = (num / 10.0).clamp(0.5, 3.0);
+                    return format!("{scaled:.1}em");
+                }
+            }
+            em_caps[0].to_string()
+        });
+        if count_in_decl > 0 {
+            normalized_count += count_in_decl;
+            format!("{prop}: {new_val};")
+        } else {
+            caps[0].to_string()
+        }
+    });
+
+    (new_css.into_owned(), normalized_count)
 }
 
-/// Applies every text-level repair to one entry (HTML / OPF / SVG).
-fn repair_text(entry_name: &str, text: &str, lang: Option<&str>, log: &mut Vec<String>) -> RepairOutcome {
+/// Applies every text-level repair to one entry (HTML / CSS / OPF / SVG).
+/// Returns the new text if anything changed.
+fn repair_text(entry_name: &str, text: &str, lang: Option<&str>, log: &mut Vec<String>) -> Option<String> {
     let is_html = entry_name.ends_with(".xhtml") || entry_name.ends_with(".html") || entry_name.ends_with(".htm");
+    let is_css = entry_name.ends_with(".css");
     let is_opf = entry_name.ends_with(".opf");
     let is_svg = entry_name.ends_with(".svg");
     let mut t = text.to_string();
@@ -127,6 +160,183 @@ fn repair_text(entry_name: &str, text: &str, lang: Option<&str>, log: &mut Vec<S
         log.push(format!(r#"   - stripped invalid role="presentation" from {n} anchors: {entry_name}"#));
     }
 
+    // --- Repair 9: deduplicate duplicate IDs in HTML -------------------------
+    // (XML/XHTML requires every id attribute to be unique within a document)
+    if is_html && t.contains("id=") {
+        let id_re = Regex::new(r#"\bid\s*=\s*(?:"([^"]+)"|'([^']+)')"#).unwrap();
+        let mut seen_ids = std::collections::HashSet::new();
+        for cap in id_re.captures_iter(&t) {
+            let id_val = cap.get(1).or_else(|| cap.get(2)).unwrap().as_str();
+            seen_ids.insert(id_val.to_string());
+        }
+        let mut used_ids = std::collections::HashSet::new();
+        let mut duplicates = 0usize;
+        let new_t = id_re.replace_all(&t, |caps: &regex::Captures| {
+            let (quote, id_val) = if let Some(m) = caps.get(1) {
+                ('"', m.as_str())
+            } else {
+                ('\'', caps.get(2).unwrap().as_str())
+            };
+            if used_ids.contains(id_val) {
+                duplicates += 1;
+                let mut suffix_idx = 1usize;
+                let mut candidate = format!("{id_val}_dup{suffix_idx}");
+                while seen_ids.contains(&candidate) || used_ids.contains(&candidate) {
+                    suffix_idx += 1;
+                    candidate = format!("{id_val}_dup{suffix_idx}");
+                }
+                used_ids.insert(candidate.clone());
+                format!(r#"id={quote}{candidate}{quote}"#)
+            } else {
+                used_ids.insert(id_val.to_string());
+                caps[0].to_string()
+            }
+        });
+        if duplicates > 0 {
+            t = new_t.into_owned();
+            log.push(format!("   - deduplicated {duplicates} duplicate id(s): {entry_name}"));
+        }
+    }
+
+    // --- Repair 10: fix blockquotes with inline content (XHTML 1.1 / EPUB 2) -
+    // (XHTML 1.1 DTD specifies <!ELEMENT blockquote (%block;)*>; inline elements
+    // such as <span>, <br>, or loose text cannot be direct children of <blockquote>)
+    if is_html && t.contains("<blockquote") {
+        let mut total_wrapped = 0usize;
+        let mut total_empty_removed = 0usize;
+        let mut search_from = 0;
+        while let Some(close_rel) = t[search_from..].find("</blockquote>") {
+            let close_idx = search_from + close_rel;
+            if let Some(open_idx) = t[..close_idx].rfind("<blockquote") {
+                if let Some(tag_end_rel) = t[open_idx..close_idx].find('>') {
+                    let tag_end = open_idx + tag_end_rel + 1;
+                    let bq_tag = t[open_idx..tag_end].to_string();
+                    let inner = t[tag_end..close_idx].to_string();
+                    let trimmed = inner.trim();
+
+                    if trimmed.is_empty() {
+                        t.replace_range(open_idx..(close_idx + "</blockquote>".len()), "");
+                        total_empty_removed += 1;
+                        search_from = open_idx;
+                        continue;
+                    }
+
+                    let starts_with_block = {
+                        let s = trimmed.trim_start_matches(|c: char| c.is_whitespace());
+                        if s.starts_with('<') {
+                            let rest = &s[1..];
+                            let tag_name = rest
+                                .split(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                                .next()
+                                .unwrap_or("")
+                                .to_lowercase();
+                            matches!(
+                                tag_name.as_str(),
+                                "p" | "div" | "table" | "ol" | "ul" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                                    | "pre" | "address" | "dl" | "hr" | "blockquote"
+                            )
+                        } else {
+                            false
+                        }
+                    };
+
+                    if !starts_with_block {
+                        let replacement = format!("{bq_tag}<div>{inner}</div></blockquote>");
+                        t.replace_range(open_idx..(close_idx + "</blockquote>".len()), &replacement);
+                        total_wrapped += 1;
+                        search_from = open_idx + replacement.len();
+                    } else {
+                        search_from = close_idx + "</blockquote>".len();
+                    }
+                } else {
+                    search_from = close_idx + "</blockquote>".len();
+                }
+            } else {
+                search_from = close_idx + "</blockquote>".len();
+            }
+        }
+
+        if total_empty_removed > 0 {
+            log.push(format!("   - removed {total_empty_removed} empty blockquote(s): {entry_name}"));
+        }
+        if total_wrapped > 0 {
+            log.push(format!(
+                "   - wrapped inline content in {total_wrapped} blockquote(s) with <div>: {entry_name}"
+            ));
+        }
+    }
+
+    // --- Repair 11: sanitize proprietary Kindle URIs -------------------------
+    // (kindle:embed:... or kindle:pos:... fail standard EPUB validation and reader navigation)
+    if is_html && t.contains("kindle:") {
+        let kindle_re = Regex::new(r#"href\s*=\s*(?:"(kindle:[^"]*)"|'(kindle:[^']*)')"#).unwrap();
+        let mut count = 0usize;
+        let new_t = kindle_re.replace_all(&t, |caps: &regex::Captures| {
+            count += 1;
+            let raw = caps.get(1).or_else(|| caps.get(2)).unwrap().as_str();
+            if raw.starts_with("kindle:embed:") {
+                r#"href="titlepage.xhtml""#.to_string()
+            } else {
+                r##"href="#"##.to_string()
+            }
+        });
+        if count > 0 {
+            t = new_t.into_owned();
+            log.push(format!("   - sanitized {count} proprietary Kindle URI(s): {entry_name}"));
+        }
+    }
+
+    // --- Repair 12: promote chapter title paragraphs to <h2> ------------------
+    // (Google Play Books web reader runs chapter-start drop-cap heuristics on <p>;
+    // titles wrapped in <p> lose their first letter or have it clipped. Using <h2>
+    // identifies them as semantic headings, protecting the title text)
+    if is_html && t.contains("calibre_19") {
+        let title_re = Regex::new(
+            r#"(?s)<p(\s+[^>]*\bclass\s*=\s*(?:"[^"]*calibre_19[^"]*"|'[^']*calibre_19[^']*')[^>]*)>(.*?)</p>"#,
+        )
+        .unwrap();
+        let n = title_re.find_iter(&t).count();
+        if n > 0 {
+            t = title_re.replace_all(&t, "<h2$1>$2</h2>").into_owned();
+            log.push(format!("   - promoted {n} chapter title paragraph(s) to <h2>: {entry_name}"));
+        }
+    }
+
+    // --- Repair 13: normalize bloated CSS margins & add first-letter drop-cap protection ---
+    // (Calibre MOBI conversions often introduce distorted margins like 68em or 227em,
+    // which break CSS multi-column pagination and clip initial characters in web readers)
+    if is_css {
+        let (new_t, count) = normalize_css_margins(&t);
+        if count > 0 {
+            t = new_t;
+            log.push(format!("   - normalized {count} excessive CSS margin(s): {entry_name}"));
+        }
+        if t.contains("calibre_19") && !t.contains("first-letter drop-cap protection") {
+            let protection = "\n\
+/* epub-fixer: title & first-letter drop-cap protection */\n\
+h1, h2, h3, .calibre_19 {\n  \
+    display: block;\n  \
+    text-indent: 0;\n\
+}\n\
+h1::first-letter, h2::first-letter, h3::first-letter, .calibre_19::first-letter, p.calibre_19::first-letter {\n  \
+    float: none !important;\n  \
+    font-size: inherit !important;\n  \
+    line-height: inherit !important;\n  \
+    margin: 0 !important;\n  \
+    padding: 0 !important;\n  \
+    display: inline !important;\n\
+}\n";
+            t.push_str(protection);
+            log.push(format!("   - added title drop-cap protection rules: {entry_name}"));
+        }
+    } else if is_html && t.contains("margin") && t.contains("em") {
+        let (new_t, count) = normalize_css_margins(&t);
+        if count > 0 {
+            t = new_t;
+            log.push(format!("   - normalized {count} excessive inline/style margin(s): {entry_name}"));
+        }
+    }
+
     // --- Repair 5: strip insecure remote refs inside SVGs ----------------------
     // (http:// references are rejected; fonts fall back to local()/system)
     if is_svg && t.contains("http://") {
@@ -174,12 +384,11 @@ fn repair_text(entry_name: &str, text: &str, lang: Option<&str>, log: &mut Vec<S
             let new_t = item_re
                 .replace_all(&t, |caps: &regex::Captures| {
                     let attrs = &caps[1];
-                    let tag = format!("<item{attrs}/>");
-                    if tag.contains(r#".svg""#) && !tag.contains("remote-resources") {
+                    if attrs.contains(r#".svg""#) && !attrs.contains("remote-resources") {
                         added += 1;
-                        return tag.replacen("/>", r#" properties="remote-resources"/>"#, 1);
+                        return format!(r#"<item{attrs} properties="remote-resources"/>"#);
                     }
-                    tag
+                    format!("<item{attrs}/>")
                 })
                 .into_owned();
             if added > 0 {
@@ -199,38 +408,12 @@ fn repair_text(entry_name: &str, text: &str, lang: Option<&str>, log: &mut Vec<S
         }
     }
 
-    if t == before {
-        RepairOutcome::Unchanged
-    } else {
-        RepairOutcome::Changed(t)
-    }
-}
-
-// CRC-32 (IEEE 802.3), table-free bitwise implementation.
-// The `zip` crate computes checksums itself; this is used by the unit tests
-// to pin the algorithm's correctness, so it only compiles under `cargo test`.
-#[cfg(test)]
-fn crc32(data: &[u8]) -> u32 {
-    let mut table = [0u32; 256];
-    for (n, slot) in table.iter_mut().enumerate() {
-        let mut c = n as u32;
-        for _ in 0..8 {
-            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
-        }
-        *slot = c;
-    }
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
-    }
-    crc ^ 0xFFFF_FFFF
+    (t != before).then_some(t)
 }
 
 /// Writes a spec-compliant EPUB ZIP:
-/// the first entry ("mimetype") MUST be STORED and uncompressed.
-///
-/// The `zip` crate handles this correctly when we pick the compression method
-/// per entry, unlike some older .NET runtimes.
+/// the first entry ("mimetype") MUST be STORED and uncompressed,
+/// everything else is deflated.
 fn write_epub(out_path: &Path, entries: &[(String, Vec<u8>)]) -> anyhow::Result<()> {
     let file = fs::File::create(out_path)?;
     let mut zw = ZipWriter::new(file);
@@ -248,84 +431,6 @@ fn write_epub(out_path: &Path, entries: &[(String, Vec<u8>)]) -> anyhow::Result<
     }
     zw.finish()?;
     Ok(())
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    use std::fmt::Write;
-    // Minimal SHA-256 to avoid pulling in another dependency.
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64) * 8;
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
-            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    }
-    let mut out = String::with_capacity(64);
-    for word in h {
-        write!(out, "{word:08x}").unwrap();
-    }
-    out
 }
 
 fn repair_one(src: &Path, out_dir: Option<&Path>, language: Option<&str>) -> anyhow::Result<()> {
@@ -348,18 +453,14 @@ fn repair_one(src: &Path, out_dir: Option<&Path>, language: Option<&str>) -> any
         std::io::Read::read_to_end(&mut entry, &mut bytes)?;
         drop(entry);
 
-        let looks_textual = ["xhtml", "html", "htm", "opf", "svg"]
+        let looks_textual = ["xhtml", "html", "htm", "opf", "svg", "css"]
             .iter()
             .any(|ext| name.to_lowercase().ends_with(ext));
         if looks_textual {
-            match std::str::from_utf8(&bytes) {
-                Ok(text) => match repair_text(&name, text, language, &mut log) {
-                    RepairOutcome::Changed(new_text) => {
-                        bytes = new_text.into_bytes();
-                    }
-                    RepairOutcome::Unchanged => {}
-                },
-                Err(_) => {} // not UTF-8: leave untouched
+            if let Ok(text) = std::str::from_utf8(&bytes) {
+                if let Some(new_text) = repair_text(&name, text, language, &mut log) {
+                    bytes = new_text.into_bytes();
+                }
             }
         }
         entries.push((name, bytes));
@@ -395,11 +496,7 @@ fn repair_one(src: &Path, out_dir: Option<&Path>, language: Option<&str>) -> any
     for line in &log {
         println!("{line}");
     }
-    let original = fs::read(src)?;
-    let repaired = fs::read(&out_path)?;
     println!("   output : {}", out_path.display());
-    println!("   sha256 original: {}", sha256_hex(&original));
-    println!("   sha256 repaired: {}", sha256_hex(&repaired));
     println!(
         "   zip integrity  : {}",
         if ok { "OK" } else { "FAILED" }
@@ -447,18 +544,12 @@ mod tests {
 
     fn fix(entry: &str, text: &str, lang: Option<&str>) -> String {
         let mut log = Vec::new();
-        match repair_text(entry, text, lang, &mut log) {
-            RepairOutcome::Changed(t) => t,
-            RepairOutcome::Unchanged => text.to_string(),
-        }
+        repair_text(entry, text, lang, &mut log).unwrap_or_else(|| text.to_string())
     }
 
     fn changed(entry: &str, text: &str) -> bool {
         let mut log = Vec::new();
-        matches!(
-            repair_text(entry, text, None, &mut log),
-            RepairOutcome::Changed(_)
-        )
+        repair_text(entry, text, None, &mut log).is_some()
     }
 
     // --- Repair 1: Adept DRM watermark removal -------------------------------
@@ -583,23 +674,110 @@ mod tests {
         assert!(!changed("content.opf", src));
     }
 
-    // --- helpers -------------------------------------------------------------------------
+    // --- Repair 9: duplicate IDs in HTML --------------------------------------
     #[test]
-    fn crc32_known_vector() {
-        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    fn duplicate_ids_are_deduplicated() {
+        let src = r#"<p id="filepos438">First</p><p id="filepos438">Second</p><p id="filepos438">Third</p>"#;
+        let out = fix("index.html", src, None);
+        assert!(out.contains(r#"id="filepos438""#));
+        assert!(out.contains(r#"id="filepos438_dup1""#));
+        assert!(out.contains(r#"id="filepos438_dup2""#));
     }
 
     #[test]
-    fn crc32_empty() {
-        assert_eq!(crc32(b""), 0);
+    fn unique_ids_are_untouched() {
+        let src = r#"<p id="id1">First</p><p id="id2">Second</p>"#;
+        assert!(!changed("index.html", src));
     }
 
+    // --- Repair 10: blockquote inline content & empty blockquotes ------------
     #[test]
-    fn sha256_known_vector() {
+    fn blockquote_inline_content_wrapped_in_div() {
+        let src = r#"<blockquote class="calibre_11"><span class="italic">Text</span></blockquote>"#;
+        let out = fix("index.html", src, None);
         assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            out,
+            r#"<blockquote class="calibre_11"><div><span class="italic">Text</span></div></blockquote>"#
         );
+    }
+
+    #[test]
+    fn nested_blockquotes_inline_content_handled() {
+        let src = r#"<blockquote class="outer"><blockquote class="inner"><span class="c">Text</span></blockquote></blockquote>"#;
+        let out = fix("index.html", src, None);
+        assert_eq!(
+            out,
+            r#"<blockquote class="outer"><blockquote class="inner"><div><span class="c">Text</span></div></blockquote></blockquote>"#
+        );
+    }
+
+    #[test]
+    fn empty_blockquote_removed() {
+        let src = r#"<div><blockquote class="empty">   </blockquote><p>Kept</p></div>"#;
+        let out = fix("index.html", src, None);
+        assert!(!out.contains("blockquote"));
+        assert!(out.contains("<p>Kept</p>"));
+    }
+
+    #[test]
+    fn blockquote_with_p_or_div_untouched() {
+        let src = r#"<blockquote class="quote"><p>Already a block</p></blockquote>"#;
+        assert!(!changed("index.html", src));
+    }
+
+    // --- Repair 11: Kindle URIs -----------------------------------------------
+    #[test]
+    fn kindle_embed_uri_rewritten_to_titlepage() {
+        let src = r#"<a href="kindle:embed:000F?mime=image/jpg"><span>Capa</span></a>"#;
+        let out = fix("index.html", src, None);
+        assert!(out.contains(r#"href="titlepage.xhtml""#));
+    }
+
+    #[test]
+    fn kindle_other_uri_rewritten_to_hash() {
+        let src = r#"<a href="kindle:pos:fid:0001"><span>Link</span></a>"#;
+        let out = fix("index.html", src, None);
+        assert!(out.contains(r##"href="#"##));
+    }
+
+    // --- Repair 12: chapter title paragraph promotion to <h2> ----------------
+    #[test]
+    fn calibre_19_title_promoted_to_h2() {
+        let src = r#"<p class="calibre_19"><span class="calibre4">Três motivos</span></p>"#;
+        let out = fix("chapter.html", src, None);
+        assert_eq!(
+            out,
+            r#"<h2 class="calibre_19"><span class="calibre4">Três motivos</span></h2>"#
+        );
+    }
+
+    #[test]
+    fn normal_paragraph_is_not_promoted() {
+        let src = r#"<p class="calibre_21">Regular body paragraph</p>"#;
+        assert!(!changed("chapter.html", src));
+    }
+
+    // --- Repair 13: CSS margin normalization and drop-cap protection ---------
+    #[test]
+    fn excessive_css_margins_normalized() {
+        let src = ".calibre_19 { margin: 68em 0 0; } .calibre_21 { margin: 27em 0 0; }";
+        let out = fix("stylesheet.css", src, None);
+        assert!(out.contains("margin: 3.0em 0 0;"));
+        assert!(out.contains("margin: 2.7em 0 0;"));
+    }
+
+    #[test]
+    fn safe_css_margins_untouched() {
+        let src = ".calibre { margin: 0 5pt; } .normal { margin: 1em 0 0; }";
+        assert!(!changed("stylesheet.css", src));
+    }
+
+    #[test]
+    fn stylesheet_with_calibre_19_gets_protection() {
+        let src = ".calibre_19 { color: #666; }";
+        let out = fix("stylesheet.css", src, None);
+        assert!(out.contains("first-letter drop-cap protection"));
+        assert!(out.contains("float: none !important;"));
     }
 
     #[test]
@@ -608,5 +786,7 @@ mod tests {
         assert!(!changed("page.xhtml", clean_page));
         let clean_opf = "<package unique-identifier=\"uid\"><dc:identifier id=\"uid\">urn:uuid:c9418062-20ac-47d4-b8a1-e21f1f1dffab</dc:identifier></package>";
         assert!(!changed("content.opf", clean_opf));
+        let clean_css = ".text { color: black; margin: 1em 0; }";
+        assert!(!changed("style.css", clean_css));
     }
 }
